@@ -1,5 +1,7 @@
-# Tests audio decoding, conversion, remuxing and spectrogram generation. Needs PowerShell 7.
+# Tests audio decoding, conversion, remuxing and spectrogram generation. Needs PowerShell 7, on Windows, Linux or macOS.
 #   pwsh .\test.ps1 -Ffmpeg dist\ffmpeg-9.0.2-audio-win-x64\ffmpeg.exe [-Reference C:\path\to\full\ffmpeg.exe]
+#   pwsh ./test.ps1 -Ffmpeg dist/ffmpeg-9.0.2-audio-linux-x64/ffmpeg [-Reference /path/to/full/ffmpeg]
+#   pwsh ./test.ps1 -Ffmpeg dist/ffmpeg-9.0.2-audio-macos-arm64/ffmpeg [-Reference /opt/homebrew/bin/ffmpeg]
 # The reference ffmpeg, a full build, makes the input files this build can't write, such as WMA, AC-3 and WavPack.
 # Without one, those inputs are skipped.
 #Requires -Version 7
@@ -11,7 +13,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $Ffmpeg = (Resolve-Path $Ffmpeg).Path
 if (-not $Reference) {
-    $Reference = (Get-Command ffmpeg.exe -ErrorAction SilentlyContinue | Where-Object { $_.Source -ne $Ffmpeg } | Select-Object -First 1).Source
+    $Reference = (Get-Command ffmpeg -CommandType Application -ErrorAction SilentlyContinue | Where-Object { $_.Source -ne $Ffmpeg } | Select-Object -First 1).Source
 }
 $work = Join-Path ([IO.Path]::GetTempPath()) "ffmpeg-audio-test-$PID"
 New-Item -ItemType Directory $work -Force | Out-Null
@@ -72,16 +74,6 @@ function New-Input([string] $name, [string[]] $arguments, [switch] $NeedsReferen
 
 function Out([string] $name) { Join-Path $work $name }
 
-# A JPEG cover, drawn with .NET because this build has no image sources.
-Add-Type -AssemblyName System.Drawing
-$coverPath = Join-Path $work 'cover.jpg'
-$bitmap = [Drawing.Bitmap]::new(300, 300)
-$graphics = [Drawing.Graphics]::FromImage($bitmap)
-$graphics.Clear([Drawing.Color]::SteelBlue)
-$graphics.FillEllipse([Drawing.Brushes]::Orange, 50, 50, 200, 200)
-$bitmap.Save($coverPath, [Drawing.Imaging.ImageFormat]::Jpeg)
-$graphics.Dispose(); $bitmap.Dispose()
-
 # Generated audio inputs this build can make itself.
 $tone = 'aevalsrc=0.4*sin(2*PI*1000*t)|0.4*sin(2*PI*5000*t):s=44100:d=4'
 $flac = New-Input 'tone.flac' @('-f', 'lavfi', '-i', $tone, '-c:a', 'flac', '-sample_fmt', 's32', '-bits_per_raw_sample', '24', '-metadata', 'title=Tone', '-metadata', 'album=Tests')
@@ -98,6 +90,8 @@ $results.Add([pscustomobject]@{ Test = 'make test inputs with lavfi'; Result = '
 # Inputs only a full build can make: other codecs and containers, and files with cover art.
 $inputs = [ordered]@{ 'tone.flac' = $flac; 'tone.wav' = $wav16 }
 if ($Reference) {
+    # A JPEG cover, drawn by the reference because this build has no video sources or JPEG encoder.
+    $coverPath = New-Input 'cover.jpg' @('-f', 'lavfi', '-i', 'testsrc2=s=300x300', '-frames:v', '1') -NeedsReference
     $src = @('-i', $wav16)
     $withCover = @('-i', $wav16, '-i', $coverPath, '-map', '0', '-map', '1', '-c:v', 'copy', '-disposition:v', 'attached_pic')
     $inputs['cover.flac'] = New-Input 'cover.flac' ($withCover + @('-c:a', 'flac')) -NeedsReference
@@ -106,7 +100,7 @@ if ($Reference) {
     $inputs['alac.m4a'] = New-Input 'alac.m4a' ($src + @('-c:a', 'alac')) -NeedsReference
     $inputs['youtube.mp4'] = New-Input 'youtube.mp4' ($src + @('-c:a', 'aac', '-b:a', '128k')) -NeedsReference
     $inputs['youtube.webm'] = New-Input 'youtube.webm' ($src + @('-c:a', 'libopus', '-b:a', '160k')) -NeedsReference
-    $inputs['vorbis.ogg'] = New-Input 'vorbis.ogg' ($src + @('-c:a', 'libvorbis')) -NeedsReference
+    $inputs['vorbis.ogg'] = New-Input 'vorbis.ogg' ($src + @('-c:a', 'libvorbis'))
     $inputs['wma.wma'] = New-Input 'wma.wma' ($src + @('-c:a', 'wmav2', '-b:a', '192k')) -NeedsReference
     $inputs['ac3.ac3'] = New-Input 'ac3.ac3' ($src + @('-c:a', 'ac3')) -NeedsReference
     $inputs['eac3.eac3'] = New-Input 'eac3.eac3' ($src + @('-c:a', 'eac3')) -NeedsReference

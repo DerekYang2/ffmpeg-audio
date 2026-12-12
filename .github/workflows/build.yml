@@ -12,12 +12,38 @@ permissions:
 
 jobs:
   build:
-    name: Build (${{ matrix.arch }})
+    name: Build (${{ matrix.target }})
     strategy:
       fail-fast: false
       matrix:
-        arch: [x64, arm64]
-    runs-on: ubuntu-latest
+        include:
+          - target: win-x64
+            runner: ubuntu-24.04
+            docker: true
+            archive: dist/*.zip
+          - target: win-arm64
+            runner: ubuntu-24.04
+            docker: true
+            archive: dist/*.zip
+          - target: linux-x64
+            runner: ubuntu-24.04
+            docker: true
+            archive: dist/*.tar.xz
+          - target: linux-arm64
+            runner: ubuntu-24.04
+            docker: true
+            archive: dist/*.tar.xz
+          - target: macos-arm64
+            runner: macos-15
+            docker: false
+            archive: dist/*.tar.xz
+          # Cross-compile macos-x64 on Apple Silicon macos-15 so Homebrew bottles (automake, nasm) install instantly
+          # without compiling from source on Intel macOS. The test job still runs it natively on macos-15-intel.
+          - target: macos-x64
+            runner: macos-15
+            docker: false
+            archive: dist/*.tar.xz
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v7
       - name: Cache the source tarballs
@@ -26,40 +52,110 @@ jobs:
           path: .cache/sources
           key: sources-${{ hashFiles('versions.sh') }}
       - name: Build the Docker image
+        if: matrix.docker
         run: docker build -t ffmpeg-audio-build .
-      - name: Build ffmpeg
-        run: docker run --rm -v "$PWD:/work" -e BUILD_DIR=/tmp/build ffmpeg-audio-build bash /work/build.sh ${{ matrix.arch }}
+      - name: Build ffmpeg (Docker)
+        if: matrix.docker
+        run: docker run --rm -v "$PWD:/work" -e BUILD_DIR=/tmp/build ffmpeg-audio-build bash /work/build.sh ${{ matrix.target }}
+      - name: Install macOS build tools
+        if: '!matrix.docker'
+        run: |
+          if [[ "${{ matrix.target }}" == "macos-x64" ]]; then
+            brew install automake nasm
+          else
+            brew install automake
+          fi
+      - name: Build ffmpeg (macOS)
+        if: '!matrix.docker'
+        run: BUILD_DIR="$RUNNER_TEMP/build" bash ./build.sh ${{ matrix.target }}
+      - name: Verify minimal dependencies
+        shell: bash
+        run: |
+          if [[ "${{ matrix.target }}" == win-* ]]; then
+            docker run --rm -v "$PWD:/work" ffmpeg-audio-build bash /work/scripts/imports.sh
+          elif [[ "${{ matrix.target }}" == linux-* ]]; then
+            exe=$(find dist -maxdepth 2 -name ffmpeg -type f -print -quit)
+            if [[ -z "$exe" ]]; then
+              echo "::error::Built ffmpeg binary not found under dist/."
+              exit 1
+            fi
+            info=$(file "$exe")
+            echo "$info"
+            if [[ "$info" != *"statically linked"* ]]; then
+              echo "::error::Expected a statically linked Linux binary: $info"
+              exit 1
+            fi
+          else
+            exe=$(find dist -maxdepth 2 -name ffmpeg -type f -print -quit)
+            if [[ -z "$exe" ]]; then
+              echo "::error::Built ffmpeg binary not found under dist/."
+              exit 1
+            fi
+            file "$exe"
+            otool -L "$exe"
+            bad=$(otool -L "$exe" | tail -n +2 | awk '{print $1}' | grep -vE '^(/usr/lib/|/System/Library/)' || true)
+            if [[ -n "$bad" ]]; then
+              echo "::error::Unexpected non-system macOS dylib dependencies:"
+              echo "$bad"
+              exit 1
+            fi
+            codesign --verify --strict "$exe"
+          fi
       - uses: actions/upload-artifact@v7
         with:
-          name: ffmpeg-${{ matrix.arch }}
-          path: dist/*.zip
+          name: ffmpeg-${{ matrix.target }}
+          path: ${{ matrix.archive }}
           if-no-files-found: error
 
   test:
-    name: Test (${{ matrix.arch }})
+    name: Test (${{ matrix.target }})
     needs: build
     strategy:
       fail-fast: false
       matrix:
         include:
-          - arch: x64
+          - target: win-x64
             runner: windows-latest
-            reference: ffmpeg-n9.0-latest-win64-gpl-9.0.zip
-          - arch: arm64
+            os: win
+            reference: ffmpeg-master-latest-win64-gpl.zip
+          - target: win-arm64
             runner: windows-11-arm
-            reference: ffmpeg-n9.0-latest-winarm64-gpl-9.0.zip
+            os: win
+            reference: ffmpeg-master-latest-winarm64-gpl.zip
+          - target: linux-x64
+            runner: ubuntu-24.04
+            os: linux
+            reference: ffmpeg-master-latest-linux64-gpl.tar.xz
+          - target: linux-arm64
+            runner: ubuntu-24.04-arm
+            os: linux
+            reference: ffmpeg-master-latest-linuxarm64-gpl.tar.xz
+          - target: macos-arm64
+            runner: macos-15
+            os: macos
+            reference: https://ffmpeg.martin-riedl.de/redirect/latest/macos/arm64/release/ffmpeg.zip
+          - target: macos-x64
+            runner: macos-15-intel
+            os: macos
+            reference: https://ffmpeg.martin-riedl.de/redirect/latest/macos/amd64/release/ffmpeg.zip
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
-          name: ffmpeg-${{ matrix.arch }}
+          name: ffmpeg-${{ matrix.target }}
           path: dist
-      - name: Unzip the build
+      - name: Unpack the build (Windows)
+        if: matrix.os == 'win'
         shell: pwsh
         run: Get-ChildItem dist/*.zip | ForEach-Object { Expand-Archive $_ dist -Force }
+      - name: Unpack the build (Unix)
+        if: matrix.os != 'win'
+        shell: bash
+        run: for f in dist/*.tar.xz; do tar -xJf "$f" -C dist; done
       # A full build makes the inputs this build can't write, such as WMA, AC-3 and WavPack.
-      - name: Download a full ffmpeg for the test inputs
+      - name: Download a full ffmpeg for the test inputs (Windows)
+        if: matrix.os == 'win'
         shell: pwsh
         run: |
           $zip = "$env:RUNNER_TEMP/reference.zip"
@@ -67,15 +163,47 @@ jobs:
           Expand-Archive $zip "$env:RUNNER_TEMP/reference"
           $exe = Get-ChildItem "$env:RUNNER_TEMP/reference" -Recurse -Filter ffmpeg.exe | Select-Object -First 1
           "REFERENCE_FFMPEG=$($exe.FullName)" >> $env:GITHUB_ENV
+      - name: Download a full ffmpeg for the test inputs (Linux)
+        if: matrix.os == 'linux'
+        shell: bash
+        run: |
+          ref="$RUNNER_TEMP/reference.tar.xz"
+          curl -fsSL --retry 3 -o "$ref" "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/${{ matrix.reference }}"
+          mkdir -p "$RUNNER_TEMP/reference"
+          tar -xJf "$ref" -C "$RUNNER_TEMP/reference"
+          exe=$(find "$RUNNER_TEMP/reference" -name ffmpeg -type f -print -quit)
+          if [[ -z "$exe" ]]; then
+            echo "::error::Reference ffmpeg not found in archive."
+            exit 1
+          fi
+          echo "REFERENCE_FFMPEG=$exe" >> "$GITHUB_ENV"
+      - name: Download a full ffmpeg for the test inputs (macOS)
+        if: matrix.os == 'macos'
+        shell: bash
+        run: |
+          ref="$RUNNER_TEMP/reference.zip"
+          curl -fsSL --retry 3 -o "$ref" "${{ matrix.reference }}"
+          mkdir -p "$RUNNER_TEMP/reference"
+          unzip -q "$ref" -d "$RUNNER_TEMP/reference"
+          exe=$(find "$RUNNER_TEMP/reference" -name ffmpeg -type f -print -quit)
+          if [[ -z "$exe" ]]; then
+            echo "::error::Reference ffmpeg not found in archive."
+            exit 1
+          fi
+          chmod +x "$exe"
+          echo "REFERENCE_FFMPEG=$exe" >> "$GITHUB_ENV"
       - name: Run the tests
         shell: pwsh
-        run: ./test.ps1 -Ffmpeg (Get-ChildItem dist -Recurse -Filter ffmpeg.exe | Select-Object -First 1).FullName -Reference $env:REFERENCE_FFMPEG
+        run: |
+          $exeName = if ($IsWindows) { 'ffmpeg.exe' } else { 'ffmpeg' }
+          $ffmpeg = (Get-ChildItem dist -Recurse -File -Filter $exeName | Select-Object -First 1).FullName
+          ./test.ps1 -Ffmpeg $ffmpeg -Reference $env:REFERENCE_FFMPEG
 
   release:
     name: Release
     if: startsWith(github.ref, 'refs/tags/')
     needs: [build, test]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
@@ -87,4 +215,4 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
-        run: gh release create "$TAG" dist/*.zip --repo "$GITHUB_REPOSITORY" --title "$TAG" --generate-notes
+        run: gh release create "$TAG" dist/*.zip dist/*.tar.xz --repo "$GITHUB_REPOSITORY" --title "$TAG" --generate-notes
